@@ -1,0 +1,26 @@
+{
+  "name": "bookmark-wiki",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Extract and deduplicate bookmark URLs and titles from HTML files.",
+  "type": "module",
+  "bin": {
+    "parse-bookmarks": "dist/parse-bookmarks.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc",
+    "parse-bookmarks": "node dist/parse-bookmarks.js",
+    "start": "node dist/parse-bookmarks.js",
+    "test": "npm run build && node --test test/*.test.js"
+  },
+  "dependencies": {
+    "htmlparser2": "^10.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.3"
+  }
+}
