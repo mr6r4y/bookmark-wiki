@@ -234,33 +234,117 @@ test("bad rows, crawl errors and unsafe model output never become completed entr
   assert.throws(() => parseNote({}, JSON.stringify({ ...note, lessons: [null] })), PageError);
 });
 
-test("usage pause occurs before DNS, staging or crawling; resuming skips completed URLs", async t => {
-  const events = [];
-  const config = await fixture(t, ["https://a.test/\tA", "https://a.test/\tduplicate", "https://b.test/\tB"],
-    async ({ title }, file) => {
-      events.push(`study ${title}`);
-      await writeFile(file, "article");
-      return JSON.stringify(note);
-    });
+test("quota resumes at the paused row without retrying failures, captionless videos or aliases", async t => {
+  const events = [], reports = [];
+  const config = await fixture(t, [
+    "\uFEFFhttps://a.test/\tA", "https://a.test/\tduplicate", "", "bad row",
+    "https://b.test/\tB", "https://youtu.be/AbCdEf_0-12?t=10\tNo captions",
+    "https://youtu.be/XbCdEf_0-12?t=30\tC", "https://youtube.com/watch?v=AbCdEf_0-12&t=80\tAlias",
+    "https://youtube.com/watch?v=XbCdEf_0-12&t=90\tAnother alias",
+  ], async ({ title }, file) => {
+    events.push(`study ${title}`);
+    if (title === "B") throw new PageError("no content");
+    if (title === "No captions") return;
+    await writeFile(file, "article");
+    return JSON.stringify(note);
+  });
   const agent = await config.createAgent();
-  let checks = 0;
+  let remaining = 3;
   agent.checkUsage = async () => {
     events.push("quota");
-    if (++checks === 2) return "Codex weekly usage is 86%";
+    if (remaining-- <= 0) return "Codex weekly usage is 86%";
   };
-  const reports = [];
   config.createAgent = async () => agent;
   config.report = line => reports.push(line);
   config.checkAddress = async url => events.push(`DNS ${url.host}`);
   const paused = await buildWiki(config);
-  assert.deepEqual(paused, { added: 1, skipped: 1, failed: 0, imageWarnings: 0, paused: true });
-  assert.deepEqual(events, ["quota", "DNS a.test", "study A", "quota"]);
-  assert.match(reports.at(-1), /Paused before line 3: .*86%/);
+  assert.deepEqual(paused, { added: 1, skipped: 2, failed: 2, imageWarnings: 0, paused: true });
+  assert.deepEqual(events, ["quota", "DNS a.test", "study A", "quota", "DNS b.test", "study B",
+    "quota", "DNS www.youtube.com", "study No captions", "quota"]);
+  assert.match(reports.at(-1), /Paused before line 7: .*86%/);
   assert.match(await readFile(join(config.root, "index.md"), "utf8"), /1 sources/);
   assert.ok(!(await readdir(config.root)).some(name => name.startsWith(".pending-")));
+
+  events.length = reports.length = 0;
+  assert.deepEqual(await buildWiki(config), { added: 0, skipped: 0, failed: 0, imageWarnings: 0, paused: true });
+  assert.deepEqual(events, ["quota"]);
+  assert.match(reports.at(-1), /Paused before line 7: .*86%/);
+  remaining = Infinity;
   const resumed = await buildWiki(config);
   assert.deepEqual(resumed, { added: 1, skipped: 2, failed: 0, imageWarnings: 0, paused: false });
-  assert.deepEqual(events.slice(4), ["quota", "DNS b.test", "study B"]);
+  assert.deepEqual(events.slice(1), ["quota", "DNS www.youtube.com", "study C"]);
+  assert.match(reports.at(-1), /line 7: added/);
+
+  // Completion ends the pass. A fresh run retries only unarchived sources.
+  events.length = 0;
+  assert.equal((await buildWiki(config)).failed, 2);
+  assert.deepEqual(events, ["quota", "DNS b.test", "study B", "quota", "DNS www.youtube.com", "study No captions"]);
+});
+
+test("quota checkpoints are specific to the input path and contents", async t => {
+  const studied = [];
+  const rows = ["https://a.test/\tA", "https://b.test/\tB"];
+  const config = await fixture(t, rows, async ({ title }, file) => {
+    studied.push(title);
+    if (title === "A") throw new PageError("no content");
+    await writeFile(file, title);
+    return JSON.stringify(note);
+  });
+  const agent = await config.createAgent();
+  config.createAgent = async () => agent;
+  agent.checkUsage = async () => studied.length ? "86%" : undefined;
+  assert.equal((await buildWiki(config)).paused, true);
+  agent.checkUsage = async () => undefined;
+  const copy = join(dirname(config.input), "copy.tsv");
+  await writeFile(copy, rows.join("\r\n"));
+  assert.equal((await buildWiki({ ...config, input: copy })).failed, 1);
+  assert.deepEqual(studied, ["A", "A", "B"]);
+  await writeFile(config.input, "https://c.test/\tC\r\n" + rows[1]);
+  assert.equal((await buildWiki(config)).added, 1);
+  assert.deepEqual(studied, ["A", "A", "B", "C"]);
+});
+
+test("invalid checkpoints fall back to a full scan without skipping unprocessed rows", async t => {
+  const config = await fixture(t, ["https://a.test/\tA", "https://b.test/\tB"], async () => assert.fail());
+  const agent = { checkUsage: async () => "86%", study: () => assert.fail() };
+  const reports = [];
+  config.createAgent = async () => agent;
+  config.report = line => reports.push(line);
+  assert.equal((await buildWiki(config)).paused, true);
+  const name = (await readdir(config.root)).find(name => name.startsWith(".resume-"));
+  assert.ok(name);
+  const path = join(config.root, name);
+  const point = JSON.parse(await readFile(path, "utf8"));
+  for (const bad of ["{", JSON.stringify({ ...point, version: 42, nextLine: 2 }),
+    JSON.stringify({ ...point, nextLine: 3 }), JSON.stringify({ ...point, nextLine: 1.5 })]) {
+    await writeFile(path, bad);
+    assert.equal((await buildWiki(config)).paused, true);
+    assert.match(reports.at(-1), /Paused before line 1:/);
+  }
+});
+
+test("an unavailable quota check saves the pending row; a stale checkpoint cannot duplicate a commit", async t => {
+  const studied = [];
+  const config = await fixture(t, ["https://a.test/\tA", "https://b.test/\tB", "https://c.test/\tC"],
+    async ({ title }, file) => {
+      studied.push(title);
+      if (title === "A") throw new PageError("no content");
+      await writeFile(file, title);
+      return JSON.stringify(note);
+    });
+  const agent = await config.createAgent();
+  config.createAgent = async () => agent;
+  agent.checkUsage = async () => { if (studied.length) throw new Error("quota unavailable"); };
+  await assert.rejects(buildWiki(config), /quota unavailable/);
+  agent.checkUsage = async () => undefined;
+  config.report = line => { if (line.includes("added")) throw new Error("interrupted"); };
+  await assert.rejects(buildWiki(config), /interrupted/);
+  await rm(join(config.root, "log.md"));
+  config.report = () => {};
+  assert.equal((await buildWiki(config)).added, 1);
+  assert.deepEqual(studied, ["A", "B", "C"]);
+  const log = await readFile(join(config.root, "log.md"), "utf8");
+  assert.deepEqual([...log.matchAll(/\[([ABC])\]/g)].map(match => match[1]), ["B", "C"]);
 });
 
 test("high or unavailable usage prevents even the first crawl", async t => {

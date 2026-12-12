@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { appendFile, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { join, posix } from "node:path";
+import { join, posix, resolve } from "node:path";
 import type { Bookmark } from "./bookmarks.js";
 import { archiveImages, publicAddress, webUrl } from "./images.js";
 import { watchUrl, youtubeVideoId } from "./youtube.js";
@@ -122,6 +122,32 @@ class Wiki {
   }
 }
 
+function sha256(value: string | Buffer): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+interface Checkpoint {
+  version: 1;
+  fingerprint: string;
+  nextLine: number;
+  attemptedVideos: string[];
+}
+
+async function readCheckpoint(path: string, fingerprint: string, lineCount: number): Promise<Checkpoint | undefined> {
+  let point: Checkpoint;
+  try {
+    point = JSON.parse(await readFile(path, "utf8"));
+  } catch (error) {
+    if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  // A stale or malformed cursor must never skip new input.
+  if (point?.version !== 1 || point.fingerprint !== fingerprint || !Number.isInteger(point.nextLine) ||
+      point.nextLine < 1 || point.nextLine > lineCount || !Array.isArray(point.attemptedVideos) ||
+      !point.attemptedVideos.every(key => typeof key === "string" && /^[a-f0-9]{64}$/.test(key))) return;
+  return point;
+}
+
 interface ImportOptions {
   root: string;
   input: string;
@@ -133,19 +159,31 @@ interface ImportOptions {
 
 export async function buildWiki({ root, input, createAgent, checkAddress = publicAddress,
   fetchImage, report = console.error }: ImportOptions) {
-  const lines = (await readFile(input, "utf8")).replace(/^\uFEFF/, "").split(/\r?\n/);
+  const contents = await readFile(input);
+  const lines = contents.toString("utf8").replace(/^\uFEFF/, "").split(/\r?\n/);
   const wiki = new Wiki(root);
   await wiki.load();
+  const path = join(root, `.resume-${sha256(resolve(input))}.json`);
+  const fingerprint = sha256(contents);
+  const checkpoint = await readCheckpoint(path, fingerprint, lines.length);
+  // A captionless or failed video has no record to replay. Remember attempts
+  // across quota stops without copying private URLs or titles into the cursor.
+  const attemptedVideos = new Set(checkpoint?.attemptedVideos);
+  function saveCheckpoint(nextLine: number): Promise<void> {
+    const point: Checkpoint = { version: 1, fingerprint, nextLine, attemptedVideos: [...attemptedVideos] };
+    return replaceFile(path, JSON.stringify(point) + "\n");
+  }
   // Older archives can contain several timestamped URLs for a single video.
   // Leave their original hashes and sequence numbers intact.
-  const seenVideos = new Set<string>();
+  const archivedVideos = new Set<string>();
   for (const archived of wiki.urls) {
     const id = youtubeVideoId(new URL(archived));
-    if (id) seenVideos.add(id);
+    if (id) archivedVideos.add(sha256(id));
   }
   const counts = { added: 0, skipped: 0, failed: 0, imageWarnings: 0, paused: false };
   let agent: WikiAgent | undefined;
-  for (const [i, line] of lines.entries()) {
+  for (let i = (checkpoint?.nextLine ?? 1) - 1; i < lines.length; i++) {
+    const line = lines[i];
     if (!line) continue;
     const label = `line ${i + 1}`;
     const [url, title, extra] = line.split("\t").map(unescapeField);
@@ -167,24 +205,31 @@ export async function buildWiki({ root, input, createAgent, checkAddress = publi
       continue;
     }
     const videoId = youtubeVideoId(target);
-    if (videoId === null || (videoId && seenVideos.has(videoId))) {
+    const videoKey = videoId && sha256(videoId);
+    if (videoId === null || (videoKey && (archivedVideos.has(videoKey) || attemptedVideos.has(videoKey)))) {
       counts.skipped++;
       continue;
-    }
-    const sourceUrl = videoId ? watchUrl(videoId) : url;
-    if (videoId) {
-      // Only try an ID once per run, even if the video lacks captions.
-      seenVideos.add(videoId);
-      target = new URL(sourceUrl);
     }
     // A previous bookmark is fully published before this check. Do not start
     // DNS, staging, crawling or model work for the next one if quota is high.
     agent ??= await createAgent(root);
-    const reason = await agent.checkUsage();
+    let reason;
+    try {
+      reason = await agent.checkUsage();
+    } catch (error) {
+      await saveCheckpoint(i + 1);
+      throw error;
+    }
     if (reason) {
+      await saveCheckpoint(i + 1);
       report(`Paused before ${label}: ${reason} Rerun the same command to resume.`);
       counts.paused = true;
-      break;
+      return counts;
+    }
+    const sourceUrl = videoId ? watchUrl(videoId) : url;
+    if (videoKey) {
+      attemptedVideos.add(videoKey);
+      target = new URL(sourceUrl);
     }
     try {
       await checkAddress(target);
@@ -245,6 +290,7 @@ export async function buildWiki({ root, input, createAgent, checkAddress = publi
       if (!committed) await rm(stage, { recursive: true, force: true });
     }
   }
+  await rm(path, { force: true });
   return counts;
 }
 

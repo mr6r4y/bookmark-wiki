@@ -31,7 +31,7 @@ npm run create-wiki -- --input data/bookmark-data-sorted.txt --wiki-output data/
 
 **Start small.** The full list has thousands of URLs. To try three first, save
 three records to a new file, run the command below, and inspect `data/wiki/index.md`.
-The full command above will resume in the same wiki.
+The full command above will skip sources already archived in the same wiki.
 
 ```bash
 head -n 3 data/bookmark-data-sorted.txt > data/wiki-sample.tsv
@@ -66,8 +66,9 @@ requests the transcript from YouTube, preferring human captions and falling back
 to automatic captions. Only transcript text goes into `content.md` and the normal
 wiki analysis. It does not archive the watch page, download video, audio or
 images, or perform speech recognition. No transcript means no model prompt and
-no wiki entry. Skipped videos without captions may be checked again on a later
-run; completed videos are recognized even under different timestamped URLs.
+no wiki entry. A quota pause does not reset video deduplication: even a
+captionless video's timestamp aliases are skipped for the rest of that pass.
+A fresh pass can retry it. Archived videos are recognized across passes.
 
 This is best-effort: YouTube can restrict caption access or change its player
 format. Network or parsing errors are reported as failed rows, never replaced
@@ -114,13 +115,22 @@ previously archived URLs.
   just like `pi-codex-usage`. If **either** reported window is **above 85%**
   (not exactly 85%), it prints the usage, scheduled reset and next input line,
   then pauses with exit code 2. A bookmark already in progress finishes normally.
-  Rerun the same command when usage drops. If the check fails or the response
-  is invalid, the CLI stops with exit code 1 rather than assume quota is available.
-- Reruns rebuild navigation from the committed records and skip archived
-  video IDs and exact web URLs, including their images. Changed titles do not refresh archived pages.
-  Failed rows are reported by line number and retried on the next run. Page
-  failures produce exit code 1 after the batch; provider or storage failures stop
-  the run. A hard interruption can leave an ignored `.pending-*` directory.
+  If the check fails or the response is invalid, the CLI stops with exit code 1
+  rather than assume quota is available.
+- **To resume after either quota stop, rerun the same command.** The CLI saves
+  the next input line atomically in `.resume-<path-hash>.json` under the wiki
+  root. With the same resolved input path and unchanged file contents, it starts
+  at that line and checks quota again before new work. It does not wait or restart
+  itself. Counts and line errors cover only the current invocation.
+- Reaching the end of the file clears that input's checkpoint. Run again to
+  retry failed rows and videos without captions. Changed input or a missing or
+  invalid checkpoint starts a fresh scan. Every run rebuilds navigation from
+  committed records and skips archived video IDs and exact web URLs, including
+  their images. Changed titles do not refresh archived pages.
+- Page failures are reported by line number and produce exit code 1 after the
+  batch. Provider or storage failures stop the run. Checkpoints are written only
+  at quota stops, so other interruptions can retry unarchived work since the last
+  checkpoint. A hard interruption can leave an ignored `.pending-*` directory.
 - The extension may keep a `.crawl4ai` cache. The image downloader attempts up to
   50 distinct inline Markdown image URLs per page, 10 MiB each, with a 15-second
   timeout. Missing or unsupported images produce warnings and keep remote links;
