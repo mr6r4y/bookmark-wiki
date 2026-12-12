@@ -3,7 +3,7 @@ import { appendFile, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } 
 import { join, posix } from "node:path";
 import type { Bookmark } from "./bookmarks.js";
 import { archiveImages, publicAddress, webUrl } from "./images.js";
-
+import { watchUrl, youtubeVideoId } from "./youtube.js";
 import { PageError, parseNote, readEntries, sourceId } from "./records.js";
 import { lineage, md, Topic, type Entry, type Guide } from "./topics.js";
 
@@ -11,7 +11,8 @@ export { PageError, parseNote };
 export type { Guide };
 export interface WikiAgent {
   checkUsage(): Promise<string | undefined>;
-  study(bookmark: Bookmark, output: string, topics: Guide): Promise<string>;
+  /** No result when a video has no accessible transcript. */
+  study(bookmark: Bookmark, output: string, topics: Guide): Promise<string | undefined>;
 }
 
 async function replaceFile(path: string, text: string): Promise<void> {
@@ -135,6 +136,13 @@ export async function buildWiki({ root, input, createAgent, checkAddress = publi
   const lines = (await readFile(input, "utf8")).replace(/^\uFEFF/, "").split(/\r?\n/);
   const wiki = new Wiki(root);
   await wiki.load();
+  // Older archives can contain several timestamped URLs for a single video.
+  // Leave their original hashes and sequence numbers intact.
+  const seenVideos = new Set<string>();
+  for (const archived of wiki.urls) {
+    const id = youtubeVideoId(new URL(archived));
+    if (id) seenVideos.add(id);
+  }
   const counts = { added: 0, skipped: 0, failed: 0, imageWarnings: 0, paused: false };
   let agent: WikiAgent | undefined;
   for (const [i, line] of lines.entries()) {
@@ -158,6 +166,17 @@ export async function buildWiki({ root, input, createAgent, checkAddress = publi
       counts.failed++;
       continue;
     }
+    const videoId = youtubeVideoId(target);
+    if (videoId === null || (videoId && seenVideos.has(videoId))) {
+      counts.skipped++;
+      continue;
+    }
+    const sourceUrl = videoId ? watchUrl(videoId) : url;
+    if (videoId) {
+      // Only try an ID once per run, even if the video lacks captions.
+      seenVideos.add(videoId);
+      target = new URL(sourceUrl);
+    }
     // A previous bookmark is fully published before this check. Do not start
     // DNS, staging, crawling or model work for the next one if quota is high.
     agent ??= await createAgent(root);
@@ -178,9 +197,15 @@ export async function buildWiki({ root, input, createAgent, checkAddress = publi
     let committed = false;
     try {
       const output = join(stage, "content.md");
-      const bookmark = { url, title: title || url };
+      const bookmark = { url: sourceUrl, title: title && title !== url ? title : sourceUrl };
       const guide = wiki.guide(bookmark);
-      const note = parseNote(bookmark, await agent.study(bookmark, output, guide));
+      const analysis = await agent.study(bookmark, output, guide);
+      if (analysis === undefined) {
+        report(`${label}: no accessible transcript for YouTube video ${videoId}; skipped`);
+        counts.skipped++;
+        continue;
+      }
+      const note = parseNote(bookmark, analysis);
       // Never replace an existing synthesis the agent did not see. New rules
       // still carry their source citation, even when the overview is preserved.
       for (const update of [note, ...note.ancestors]) {
@@ -190,16 +215,18 @@ export async function buildWiki({ root, input, createAgent, checkAddress = publi
         }
       }
       note.related = note.related.filter(name => name !== note.category && wiki.topics.has(name));
-      const markdown = await readFile(output, "utf8");
-      const local = await archiveImages(markdown, url, stage, reason => {
-        counts.imageWarnings++;
-        report(`${label}: image: ${reason}`);
-      }, fetchImage);
-      if (local !== markdown) await writeFile(output, local);
+      if (!videoId) {
+        const markdown = await readFile(output, "utf8");
+        const local = await archiveImages(markdown, url, stage, reason => {
+          counts.imageWarnings++;
+          report(`${label}: image: ${reason}`);
+        }, fetchImage);
+        if (local !== markdown) await writeFile(output, local);
+      }
       const record = { ...note, sequence: wiki.urls.size + 1, importedAt: new Date().toISOString() };
       await writeFile(join(stage, "record.json"), JSON.stringify(record, null, 2) + "\n");
       const folder = `topics/${note.category}/sources`;
-      const directory = `${folder}/${sourceId(url)}`;
+      const directory = `${folder}/${sourceId(sourceUrl)}`;
       await mkdir(join(root, folder), { recursive: true });
       await rename(stage, join(root, directory));
       committed = true;

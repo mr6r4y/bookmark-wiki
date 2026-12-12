@@ -23,6 +23,13 @@ test("isolated Pi sessions can invoke only the host-controlled crawl4ai extensio
   await mkdir(join(dir, "bin"));
   const executable = (name, body) => writeFile(join(dir, "bin", name), `#!${process.execPath}\n${body}\n`, { mode: 0o700 });
   await executable("crwl", `
+    if (process.argv.at(-1) === 'https://www.youtube.com/watch?v=AbCdEf_0-12') {
+      const file = process.argv.indexOf('-O');
+      if (file < 0 || !process.argv.includes('all') || !process.argv.includes('--bypass-cache')) process.exit(1);
+      const html = '<script>var ytInitialPlayerResponse = {"videoDetails":{"videoId":"AbCdEf_0-12"}};</script>';
+      require('node:fs').writeFileSync(process.argv[file + 1], JSON.stringify({ html }));
+      process.exit(0);
+    }
     if (process.argv.at(-1) !== 'https://example.test/') process.exit(1);
     console.log(JSON.stringify({ html: '<p>Article</p>', media: { images: [{src:'/img.png',alt:'Figure'}] } }));
   `);
@@ -57,6 +64,10 @@ test("isolated Pi sessions can invoke only the host-controlled crawl4ai extensio
       assert.match(markdown, /# Article/);
       assert.match(markdown, /!\[Figure\]\(https:\/\/example.test\/img.png\)/);
       assert.equal(await readFile(join(dir, `page-${i}.raw.html`), "utf8"), "<p>Article</p>");
+      const videoOutput = join(dir, "transcript.md");
+      assert.equal(await crawl(session, "https://youtu.be/AbCdEf_0-12?t=10", videoOutput), undefined);
+      await assert.rejects(readFile(videoOutput), { code: "ENOENT" });
+      await assert.rejects(readFile(join(dir, "player.json")), { code: "ENOENT" });
     } finally {
       session.dispose();
     }

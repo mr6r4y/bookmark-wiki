@@ -45,13 +45,35 @@ create-wiki --input data/bookmark-data-sorted.txt --wiki-output data/wiki
 ```
 
 The input is the headerless escaped TSV described below. Each new HTTP(S) URL
-is processed sequentially. The host calls the registered Pi `crawl4ai` tool with
+is processed sequentially. For web articles, the host calls Pi’s `crawl4ai` tool with
 Trafilatura, then a fresh in-memory, tool-free Pi session analyzes the text using
 `openai-codex/gpt-6-luna` with low thinking. The model sees the URL, title,
 page text (up to 48,000 characters, keeping the beginning and end), topic names
 and a bounded selection of previous overviews. It returns structured notes, not
 filesystem commands. This uses web traffic, disk space and Codex quota. Only
 process material you are comfortable sending to the provider.
+
+### YouTube transcripts
+
+YouTube video links are processed once per **case-sensitive video ID**. Watch,
+`youtu.be`, Shorts, live and embed URLs share a canonical watch link without
+timestamps or tracking parameters. A URL with both a video ID and `list=` selects
+only that video. Playlist pages, channels and other non-video YouTube links are
+ignored before any quota check or crawl.
+
+Crawl4AI reads the public player data to locate caption tracks. The importer
+requests the transcript from YouTube, preferring human captions and falling back
+to automatic captions. Only transcript text goes into `content.md` and the normal
+wiki analysis. It does not archive the watch page, download video, audio or
+images, or perform speech recognition. No transcript means no model prompt and
+no wiki entry. Skipped videos without captions may be checked again on a later
+run; completed videos are recognized even under different timestamped URLs.
+
+This is best-effort: YouTube can restrict caption access or change its player
+format. Network or parsing errors are reported as failed rows, never replaced
+with watch-page text.
+
+### Wiki layout
 
 ```text
 data/wiki/
@@ -94,8 +116,8 @@ previously archived URLs.
   then pauses with exit code 2. A bookmark already in progress finishes normally.
   Rerun the same command when usage drops. If the check fails or the response
   is invalid, the CLI stops with exit code 1 rather than assume quota is available.
-- Reruns rebuild navigation from the committed records and skip exact archived
-  URLs, including their images. Changed titles do not refresh archived pages.
+- Reruns rebuild navigation from the committed records and skip archived
+  video IDs and exact web URLs, including their images. Changed titles do not refresh archived pages.
   Failed rows are reported by line number and retried on the next run. Page
   failures produce exit code 1 after the batch; provider or storage failures stop
   the run. A hard interruption can leave an ignored `.pending-*` directory.

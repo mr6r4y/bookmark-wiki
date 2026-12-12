@@ -13,6 +13,7 @@ Build or resume a Markdown wiki using Pi, crawl4ai and openai-codex.
   -h, --help     Show this help
 
 New bookmarks trigger web requests, image downloads and model usage.
+YouTube: import transcripts once per video ID; ignore playlists and non-video links.
 Pauses before a new bookmark if any Codex quota window exceeds 85% (exit 2).
 `;
 
@@ -33,7 +34,7 @@ async function main(): Promise<void> {
   const { added, skipped, failed, imageWarnings, paused } = await buildWiki({
     input: values.input, root, createAgent: createPiAgent,
   });
-  console.log(`${added} added, ${skipped} already archived, ${failed} failed, ${imageWarnings} image warnings`);
+  console.log(`${added} added, ${skipped} skipped, ${failed} failed, ${imageWarnings} image warnings`);
   if (paused) process.exitCode = 2;
   else if (failed) process.exitCode = 1;
 }

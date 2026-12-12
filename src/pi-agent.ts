@@ -1,11 +1,12 @@
 import { execFileSync } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Bookmark } from "./bookmarks.js";
 import { checkCodexUsage } from "./codex-usage.js";
-import { maxDepth } from "./topics.js";
+import { maxDepth, md } from "./topics.js";
+import { watchUrl, youtubeTranscript, youtubeVideoId } from "./youtube.js";
 import { PageError, type Guide, type WikiAgent } from "./wiki.js";
 
 const provider = "openai-codex";
@@ -22,6 +23,8 @@ Reuse existingTopics.categories paths and prefixes. Prefer an existing category 
 a synonym. Add a child only for a distinct, reusable subject; do not make a category
 for each page. Broad sources can stay at the parent, even if it has children.
 Summarize what the source contributes in 1-3 sentences, not what the title suggests.
+For YouTube, the page text is a transcript. Use only its words, allow for caption
+errors and never infer what was shown on screen.
 Write a short overview of the whole category (max 500 characters). If an earlier
 overview is supplied for this category, synthesize it with the new evidence instead
 of replacing it with a single-page summary. Preserve qualifications or disagreements.
@@ -59,22 +62,47 @@ interface Session {
   dispose(): void;
 }
 
-export async function crawl(session: Session, url: string, output: string): Promise<string> {
+export async function crawl(session: Session, url: string, output: string): Promise<string | undefined> {
+  const videoId = youtubeVideoId(new URL(url));
+  if (videoId === null) return;
+  // Fresh player data is used only to discover time-limited caption URLs.
+  const artifact = videoId ? join(dirname(output), "player.json") : output;
+  const options = videoId ? {
+    url: watchUrl(videoId), output_format: "all", bypass_cache: true,
+    browser_config: "text_mode=true,java_script_enabled=false",
+  } : {
+    url, output_format: "markdown", extractor: "trafilatura",
+    include_links: true, include_images: true, include_tables: true,
+  };
   const runner = session.extensionRunner;
   const tool = runner.getToolDefinition("crawl4ai");
   if (!tool) throw new Error("Pi did not register the crawl4ai tool");
   const result = await tool.execute("archive", {
-    url, output_file: output, output_format: "markdown", extractor: "trafilatura",
-    include_links: true, include_images: true, include_tables: true, timeout: 60,
+    ...options, output_file: artifact, timeout: 60,
   }, undefined, undefined, runner.createToolContext("archive", undefined));
-  if (result.isError || result.details?.fullOutputPath !== output) {
+  if (result.isError || result.details?.fullOutputPath !== artifact) {
     const reason = result.content[0]?.text.split("\n")[0] || "No crawl output";
     if (result.details?.installed === false || reason.includes("not installed")) throw new Error(reason);
     throw new PageError(reason);
   }
-  const markdown = await readFile(output, "utf8");
-  if (!markdown.trim()) throw new PageError("Empty crawl output");
-  return markdown;
+  const content = await readFile(artifact, "utf8");
+  if (!content.trim()) throw new PageError("Empty crawl output");
+  if (!videoId) return content;
+
+  await rm(artifact);
+  let page;
+  try {
+    page = JSON.parse(content);
+  } catch {
+    throw new PageError("Invalid Crawl4AI YouTube response");
+  }
+  if (Array.isArray(page)) page = page[0];
+  if (page?.success === false || typeof page?.html !== "string") throw new PageError("YouTube page unavailable");
+  const transcript = await youtubeTranscript(videoId, page.html);
+  if (!transcript) return;
+  // Render captions as text, never as remote Markdown images or embedded HTML.
+  await writeFile(output, transcript.split("\n").map(md).join("\n") + "\n");
+  return transcript;
 }
 
 function prompt(bookmark: Bookmark, markdown: string, topics: Guide): string {
@@ -131,6 +159,7 @@ export async function createPiAgent(cwd: string): Promise<WikiAgent> {
     try {
       await session.bindExtensions({});
       const markdown = await crawl(session, bookmark.url, output);
+      if (markdown === undefined) return;
       await session.prompt(prompt(bookmark, markdown, topics));
       const last = session.messages.at(-1);
       if (last?.stopReason !== "stop") {
