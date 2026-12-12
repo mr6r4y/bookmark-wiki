@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import pkg from "../package.json" with { type: "json" };
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const cli = join(root, pkg.bin["parse-bookmarks"]);
 
-function run(args, cwd = root) {
+function run(args, { project = root, cwd = root } = {}) {
+  const cli = join(project, pkg.bin["parse-bookmarks"]);
   return spawnSync(process.execPath, [cli, ...args], {
     cwd,
     encoding: "utf8",
@@ -18,11 +18,13 @@ function run(args, cwd = root) {
   });
 }
 
-async function fixtures(t, files) {
-  const directory = await mkdtemp(join(tmpdir(), "bookmark-wiki-test-"));
+async function fixtures(t, files, parent = tmpdir()) {
+  const directory = await mkdtemp(join(parent, "bookmark-wiki-test-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   for (const [name, html] of Object.entries(files)) {
-    await writeFile(join(directory, name), html, "utf8");
+    const path = join(directory, name);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, html, "utf8");
   }
   return directory;
 }
@@ -106,28 +108,22 @@ test("succeeds with empty output if the HTML contains no bookmarks", async (t) =
   assert.equal(result.stdout, "");
 });
 
-test("default input uses the project's exports, independently of the working directory", async (t) => {
-  const directory = await fixtures(t, {});
-  const data = join(root, "data");
-  const paths = (await readdir(data, { withFileTypes: true }))
-    .filter((entry) => entry.isFile() && /\.html?$/iu.test(entry.name))
-    .map((entry) => entry.name)
-    .sort()
-    .map((name) => join(data, name));
-  assert.ok(paths.length > 0, "Expected the supplied HTML exports in data/");
+test("default input reads HTML exports in filename order regardless of working directory", async (t) => {
+  // The CLI resolves ../data/ from its own file. Keep its temporary copy
+  // under the package root so Node can still resolve installed dependencies.
+  const project = await fixtures(t, {
+    "data/z.html": '<a href="/shared">Later</a><a href="/last">Last</a>',
+    "data/a.HTM": '<a href="/shared">First</a>',
+    "data/ignored.txt": '<a href="/ignored">Ignored</a>',
+  }, root);
+  await cp(join(root, "dist"), join(project, "dist"), { recursive: true });
+  const cwd = await fixtures(t, {
+    "data/other.html": '<a href="/wrong">Wrong directory</a>',
+  });
 
-  const explicit = run(paths);
-  const defaults = run([], directory);
-  assert.ifError(explicit.error);
-  assert.ifError(defaults.error);
-  assert.equal(explicit.status, 0, explicit.stderr);
-  assert.equal(defaults.status, 0, defaults.stderr);
-  assert.equal(defaults.stdout, explicit.stdout);
-  assert.equal(defaults.stderr, "");
-
-  const lines = defaults.stdout.trimEnd().split("\n");
-  const urls = lines.map((line) => line.split("\t")[0]);
-  assert.ok(lines.length > 0);
-  assert.ok(lines.every((line) => line.includes("\t")));
-  assert.equal(new Set(urls).size, urls.length);
+  const result = run([], { project, cwd });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, "");
+  assert.equal(result.stdout, "/shared\tFirst\n/last\tLast\n");
 });
