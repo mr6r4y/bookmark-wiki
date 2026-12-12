@@ -25,8 +25,8 @@ OAuth refresh to Pi. It does not install packages or change your model defaults.
 From `/w/bookmark-wiki` after building:
 
 ```bash
-node dist/create-wiki.js --help
-node dist/create-wiki.js --input data/bookmark-data-sorted.txt --wiki-output data/wiki
+npm run create-wiki -- --help
+npm run create-wiki -- --input data/bookmark-data-sorted.txt --wiki-output data/wiki
 ```
 
 **Start small.** The full list has thousands of URLs. To try three first, save
@@ -35,7 +35,13 @@ The full command above will resume in the same wiki.
 
 ```bash
 head -n 3 data/bookmark-data-sorted.txt > data/wiki-sample.tsv
-node dist/create-wiki.js --input data/wiki-sample.tsv --wiki-output data/wiki
+npm run create-wiki -- --input data/wiki-sample.tsv --wiki-output data/wiki
+```
+
+If the package binary is on your `PATH`, invoke it directly:
+
+```bash
+create-wiki --input data/bookmark-data-sorted.txt --wiki-output data/wiki
 ```
 
 The input is the headerless escaped TSV described below. Each new HTTP(S) URL
@@ -51,18 +57,35 @@ process material you are comfortable sending to the provider.
 data/wiki/
   index.md                         # topics, counts and key concepts
   log.md                           # chronological links to archived sources
-  topics/<category>/
-    lessons.md                     # synthesis, rules with citations, related topics and sources
-    <url-hash>/
-      content.md                   # full extraction with local image links
-      content.raw.html             # raw HTML preserved by the extension
-      images/                      # downloaded inline images, when present
-      record.json                  # provenance and validated analysis for rebuilding
+  topics/programming/
+    index.md                       # branch overview and child topics
+    lessons.md                     # broader rules with citations
+    game-development/
+      index.md                     # breadcrumbs, related topics and direct sources
+      lessons.md                   # specialized rules and lessons
+      sources/<url-hash>/
+        content.md                 # full extraction with local image links
+        content.raw.html           # raw HTML preserved by the extension
+        images/                    # downloaded inline images, when present
+        record.json                # provenance and validated analysis for rebuilding
 ```
+
+Each bookmark has one category path, e.g. `security/embedded` or
+`programming/game-development`. Pi reuses existing paths or creates new branches
+up to **four levels** deep. Each segment is a lowercase ASCII kebab-case slug
+of at most 60 characters. Below the first level, `sources` and 24-digit hexadecimal
+archive IDs are reserved. A category may have both direct sources and children.
+
+The same model response supplies specialized lessons and broader principles for
+the parent topics. Each level has an `index.md` and a `lessons.md`; citations point
+to the one archived copy of a source. The root index shows nested branches with
+subtree counts. Existing flat archives at `topics/<category>/<url-hash>/` are read
+in place and can coexist with new `sources/` directories. Reruns do not recategorize
+previously archived URLs.
 
 - Use an empty/new directory or an existing generated wiki, with one writer at a
   time. The CLI publishes each completed source by directory rename, then updates
-  the category, log and index. These Markdown navigation pages are **generated**:
+  the category, its ancestors, the log and the root index. These pages are **generated**:
   edits to them are replaced on the next run. Keep separate personal notes.
 - Before each unarchived bookmark (including the first), the CLI requests fresh
   quota data from ChatGPT's `/backend-api/wham/usage` endpoint using Pi OAuth,

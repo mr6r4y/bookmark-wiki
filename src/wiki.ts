@@ -1,121 +1,17 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { appendFile, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import type { Bookmark } from "./bookmarks.js";
 import { archiveImages, publicAddress, webUrl } from "./images.js";
 
-// Only source-specific errors are recoverable. Storage and provider failures stop the batch.
-export class PageError extends Error {}
-export interface Guide {
-  categories: string[];
-  context: { category: string; concepts: string; overview: string }[];
-}
+import { PageError, parseNote, readEntries, sourceId } from "./records.js";
+import { lineage, md, Topic, type Entry, type Guide } from "./topics.js";
+
+export { PageError, parseNote };
+export type { Guide };
 export interface WikiAgent {
   checkUsage(): Promise<string | undefined>;
   study(bookmark: Bookmark, output: string, topics: Guide): Promise<string>;
-}
-
-interface Lesson { concept: string; rule: string }
-interface Note extends Bookmark {
-  category: string;
-  summary: string;
-  overview: string;
-  lessons: Lesson[];
-  related: string[];
-}
-interface Entry extends Note { importedAt: string; sequence: number }
-
-const slug = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
-function category(value: unknown): value is string {
-  return typeof value === "string" && value.length <= 60 && slug.test(value);
-}
-function plain(value: unknown, limit: number): string {
-  if (typeof value !== "string" || !value.trim() || value.length > limit) {
-    throw new PageError("Invalid note field");
-  }
-  return value.replace(/\s+/gu, " ").trim();
-}
-
-export function parseNote(bookmark: Bookmark, response: string): Note {
-  let value: unknown;
-  try {
-    value = JSON.parse(response.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, ""));
-  } catch {
-    throw new PageError("Pi did not return valid JSON");
-  }
-  return validateNote(bookmark, value);
-}
-
-function validateNote(bookmark: Bookmark, data: unknown): Note {
-  if (!data || typeof data !== "object") throw new PageError("Expected a note object");
-  const value = data as Record<string, unknown>;
-  if (value.skip === true) throw new PageError("No useful page content");
-  if (!category(value.category) || !Array.isArray(value.lessons) || value.lessons.length > 5 ||
-      !Array.isArray(value.related) || value.related.length > 3 || !value.related.every(category)) {
-    throw new PageError("Invalid category, lessons or related topics from Pi");
-  }
-  const lessons = value.lessons.map((item: Partial<Lesson> | null) => ({
-    concept: plain(item?.concept, 100), rule: plain(item?.rule, 1000),
-  }));
-  return {
-    ...bookmark, category: value.category, summary: plain(value.summary, 2000), lessons,
-    overview: plain(value.overview, 1000), related: value.related,
-  };
-}
-
-// Hash the exact input URL, not a title or a model-selected destination.
-function sourceId(url: string): string {
-  return createHash("sha256").update(url).digest("hex").slice(0, 24);
-}
-
-function md(text: string): string {
-  return text.replace(/\s+/gu, " ").replace(/[\\`*_\[\]<>#!~|]/g, "\\$&");
-}
-
-class Topic {
-  sources: Note[] = [];
-  concepts = new Map<string, Map<string, number[]>>();
-  related = new Set<string>();
-
-  add(note: Note): void {
-    const number = this.sources.push(note);
-    for (const { concept, rule } of note.lessons) {
-      const rules = this.concepts.get(concept) ?? new Map<string, number[]>();
-      const citations = rules.get(rule) ?? [];
-      if (!citations.includes(number)) citations.push(number);
-      rules.set(rule, citations);
-      this.concepts.set(concept, rules);
-    }
-    for (const name of note.related) this.related.add(name);
-  }
-
-  get overview(): string {
-    return this.sources.at(-1)!.overview;
-  }
-
-  render(name: string): string {
-    const lines = [`# ${name}`, "", "[Wiki index](../../index.md)", "", md(this.overview), ""];
-    if (this.related.size) {
-      const links = [...this.related].sort().map(other => `[${other}](../${other}/lessons.md)`);
-      lines.push(`See also: ${links.join(" · ")}`, "");
-    }
-    lines.push("## Rules and lessons", "");
-    for (const [concept, rules] of this.concepts) {
-      lines.push(`### ${md(concept)}`, "");
-      for (const [rule, numbers] of rules) {
-        const refs = numbers.map(n => `[${n}](${sourceId(this.sources[n - 1]!.url)}/content.md)`);
-        lines.push(`- ${md(rule)} — ${refs.join(", ")}`);
-      }
-      lines.push("");
-    }
-    if (!this.concepts.size) lines.push("No rules extracted yet.", "");
-    lines.push("## Sources", "");
-    this.sources.forEach(({ url, title, summary }, i) => {
-      lines.push(`${i + 1}. [${md(title)}](${sourceId(url)}/content.md) · [original](<${webUrl(url).href}>)`,
-        `    ${md(summary)}`);
-    });
-    return lines.join("\n") + "\n";
-  }
 }
 
 async function replaceFile(path: string, text: string): Promise<void> {
@@ -126,7 +22,7 @@ async function replaceFile(path: string, text: string): Promise<void> {
 
 function logLine(entry: Entry): string {
   const folder = `topics/${entry.category}`;
-  return `- ${entry.importedAt} · [${entry.category}](${folder}/lessons.md) · [${md(entry.title)}](${folder}/${sourceId(entry.url)}/content.md)\n`;
+  return `- ${entry.importedAt} · [${entry.category}](${folder}/lessons.md) · [${md(entry.title)}](${entry.contentPath})\n`;
 }
 
 class Wiki {
@@ -134,11 +30,16 @@ class Wiki {
   readonly urls = new Set<string>();
   constructor(readonly root: string) {}
 
-  add(note: Note): void {
-    const topic = this.topics.get(note.category) ?? new Topic();
-    topic.add(note);
-    this.topics.set(note.category, topic);
-    this.urls.add(note.url);
+  add(entry: Entry): void {
+    let parent: Topic | undefined;
+    for (const name of lineage(entry.category)) {
+      const topic = this.topics.get(name) ?? new Topic(name);
+      this.topics.set(name, topic);
+      parent?.children.set(name, topic);
+      topic.add(entry);
+      parent = topic;
+    }
+    this.urls.add(entry.url);
   }
 
   // Source directories are the commit records. Regenerate derived Markdown after
@@ -153,23 +54,7 @@ class Wiki {
     }
     const base = join(this.root, "topics");
     await mkdir(base, { recursive: true });
-    const entries: Entry[] = [];
-    for (const folder of await readdir(base, { withFileTypes: true })) {
-      if (!folder.isDirectory() || !category(folder.name)) throw new Error("Unexpected topic path");
-      const path = join(base, folder.name);
-      for (const entry of await readdir(path, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue;
-        const record = join(path, entry.name, "record.json");
-        const data = JSON.parse(await readFile(record, "utf8"));
-        const { url, title, sequence, importedAt } = data;
-        const note = validateNote({ url, title }, data);
-        if (note.category !== folder.name || sourceId(url) !== entry.name || !Number.isInteger(sequence) ||
-            typeof importedAt !== "string" || typeof title !== "string") {
-          throw new Error(`Inconsistent wiki record: ${record}`);
-        }
-        entries.push({ ...note, sequence, importedAt });
-      }
-    }
+    const entries = await readEntries(this.root);
     // Filesystem order is not ingestion order: it must not change citations or
     // replace a newer overview with an older one on restart.
     entries.sort((a, b) => a.sequence - b.sequence);
@@ -184,36 +69,53 @@ class Wiki {
     await this.writeIndex();
   }
 
-  writeTopic(name: string): Promise<void> {
-    return replaceFile(join(this.root, "topics", name, "lessons.md"), this.topics.get(name)!.render(name));
+  async writeTopic(name: string): Promise<void> {
+    const topic = this.topics.get(name)!;
+    const path = join(this.root, "topics", name);
+    await replaceFile(join(path, "lessons.md"), topic.renderLessons());
+    await replaceFile(join(path, "index.md"), topic.renderIndex());
   }
 
-  // The same routing information drives both the human index and the next prompt.
-  routes(): [string, Topic, string][] {
-    return [...this.topics.keys()].sort().map(name => {
-      const topic = this.topics.get(name)!;
-      return [name, topic, [...topic.concepts.keys()].slice(0, 6).join(", ")];
-    });
+  // Visit a whole subtree before its next sibling (e.g. art/painting before art-history).
+  routes(): Topic[] {
+    const routes: Topic[] = [];
+    function visit(topic: Topic): void {
+      routes.push(topic);
+      topic.sortedChildren.forEach(visit);
+    }
+    [...this.topics.keys()].filter(name => !name.includes("/")).sort()
+      .forEach(name => visit(this.topics.get(name)!));
+    return routes;
   }
 
   guide(bookmark: Bookmark): Guide {
     // Prefer topically similar overviews without sending the entire wiki on every call.
     const words = new Set(bookmark.title.toLowerCase().split(/[^\p{L}\p{N}]+/u));
-    const ranked = this.routes().map(([category, topic, concepts]) => {
-      const terms = `${category} ${concepts}`.toLowerCase().split(/[^\p{L}\p{N}]+/u);
+    const ranked = this.routes().map(topic => {
+      const terms = `${topic.name} ${topic.keywords}`.toLowerCase().split(/[^\p{L}\p{N}]+/u);
       const score = terms.filter(word => word.length > 2 && words.has(word)).length;
-      return { category, concepts, overview: topic.overview.slice(0, 600), score };
+      return { name: topic.name, score };
     }).sort((a, b) => b.score - a.score);
-    return {
-      categories: ranked.slice(0, 500).map(item => item.category),
-      context: ranked.slice(0, 8).map(({ category, concepts, overview }) => ({ category, concepts, overview })),
-    };
+    const names = new Set<string>();
+    for (const { name } of ranked) {
+      for (const prefix of lineage(name)) names.add(prefix);
+      if (names.size >= 500) break;
+    }
+    const categories = [...names].slice(0, 500);
+    const context = categories.slice(0, 8).map(category => {
+      const topic = this.topics.get(category)!;
+      return { category, concepts: topic.keywords, overview: topic.overview.slice(0, 600) };
+    });
+    return { categories, context };
   }
 
   writeIndex(): Promise<void> {
     const lines = ["# Bookmark wiki", "", `${this.urls.size} sources in ${this.topics.size} topics · [Import log](log.md)`, ""];
-    for (const [name, topic, concepts] of this.routes()) {
-      lines.push(`- [${name}](topics/${name}/lessons.md) (${topic.sources.length})${concepts ? ` — ${md(concepts)}` : ""}`);
+    for (const topic of this.routes()) {
+      const indent = "  ".repeat(topic.name.split("/").length - 1);
+      const folder = `topics/${topic.name}`;
+      const keywords = topic.keywords ? ` — ${md(topic.keywords)}` : "";
+      lines.push(`${indent}- [${posix.basename(topic.name)}](${folder}/index.md) (${topic.total}) · [lessons](${folder}/lessons.md)${keywords}`);
     }
     return replaceFile(join(this.root, "index.md"), lines.join("\n") + "\n");
   }
@@ -279,10 +181,13 @@ export async function buildWiki({ root, input, createAgent, checkAddress = publi
       const bookmark = { url, title: title || url };
       const guide = wiki.guide(bookmark);
       const note = parseNote(bookmark, await agent.study(bookmark, output, guide));
-      const prior = wiki.topics.get(note.category);
-      if (prior && !guide.context.some(topic => topic.category === note.category)) {
-        // Never replace a synthesis the agent did not see.
-        note.overview = prior.overview;
+      // Never replace an existing synthesis the agent did not see. New rules
+      // still carry their source citation, even when the overview is preserved.
+      for (const update of [note, ...note.ancestors]) {
+        const prior = wiki.topics.get(update.category);
+        if (prior && !guide.context.some(topic => topic.category === update.category)) {
+          update.overview = prior.overview;
+        }
       }
       note.related = note.related.filter(name => name !== note.category && wiki.topics.has(name));
       const markdown = await readFile(output, "utf8");
@@ -291,14 +196,16 @@ export async function buildWiki({ root, input, createAgent, checkAddress = publi
         report(`${label}: image: ${reason}`);
       }, fetchImage);
       if (local !== markdown) await writeFile(output, local);
-      const entry: Entry = { ...note, sequence: wiki.urls.size + 1, importedAt: new Date().toISOString() };
-      await writeFile(join(stage, "record.json"), JSON.stringify(entry, null, 2) + "\n");
-      const folder = join(root, "topics", note.category);
-      await mkdir(folder, { recursive: true });
-      await rename(stage, join(folder, sourceId(url)));
+      const record = { ...note, sequence: wiki.urls.size + 1, importedAt: new Date().toISOString() };
+      await writeFile(join(stage, "record.json"), JSON.stringify(record, null, 2) + "\n");
+      const folder = `topics/${note.category}/sources`;
+      const directory = `${folder}/${sourceId(url)}`;
+      await mkdir(join(root, folder), { recursive: true });
+      await rename(stage, join(root, directory));
       committed = true;
+      const entry = { ...record, contentPath: `${directory}/content.md` };
       wiki.add(entry);
-      await wiki.writeTopic(entry.category);
+      for (const name of lineage(entry.category).reverse()) await wiki.writeTopic(name);
       await appendFile(join(root, "log.md"), logLine(entry));
       await wiki.writeIndex();
       counts.added++;

@@ -5,7 +5,8 @@
   "description": "Extract and deduplicate bookmark URLs and titles from HTML files.",
   "type": "module",
   "bin": {
-    "parse-bookmarks": "dist/parse-bookmarks.js"
+    "parse-bookmarks": "dist/parse-bookmarks.js",
+    "create-wiki": "dist/create-wiki.js"
   },
   "engines": {
     "node": ">=22"
@@ -13,6 +14,7 @@
   "scripts": {
     "build": "tsc",
     "parse-bookmarks": "node dist/parse-bookmarks.js",
+    "create-wiki": "node dist/create-wiki.js",
     "start": "node dist/parse-bookmarks.js",
     "test": "npm run build && node --test test/*.test.js"
   },

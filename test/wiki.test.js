@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { access, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { archiveImages, publicAddress, webUrl } from "../dist/images.js";
@@ -68,7 +69,7 @@ test("ingest escaped TSV, reuse concepts, cite local sources and recover indexes
   assert.match(await readFile(index, "utf8"), /3 sources in 2 topics/);
   const text = await readFile(lessons, "utf8");
   assert.equal(text.match(/Keep soil moist\./g).length, 1);
-  const refs = [...text.matchAll(/\[\d+\]\(([0-9a-f]+)\/content.md\)/g)];
+  const refs = [...text.matchAll(/\[\d+\]\((sources\/[0-9a-f]+)\/content.md\)/g)];
   assert.equal(refs.length, 2);
   for (const [, id] of refs) {
     assert.equal(await readFile(join(topic, id, "content.md"), "utf8"), "Article ![photo](images/1.png)");
@@ -90,6 +91,129 @@ test("ingest escaped TSV, reuse concepts, cite local sources and recover indexes
   assert.match(await readFile(index, "utf8"), /topics\/gardening\/lessons.md/);
   assert.equal(await readFile(lessons, "utf8"), text);
   assert.equal(await readFile(log, "utf8"), history);
+});
+
+test("category paths are bounded, safe and validated for related and ancestor entries", () => {
+  const valid = "programming/game-development/graphics/lighting";
+  const parse = fields => parseNote({}, JSON.stringify({ ...note, ...fields }));
+  assert.equal(parse({ category: valid, related: ["security/embedded"] }).category, valid);
+  for (const category of [
+    "", "/start", "end/", "a//b", ".", "a/../b", "a/./b", "a\\b", "a/%2e%2e", "a/b/c/d/e",
+    "a/Bad", "a/b--c", "a/sources", "a/" + "f".repeat(24), "a/" + "x".repeat(61),
+  ]) {
+    assert.throws(() => parse({ category }), PageError, category);
+    assert.throws(() => parse({ related: [category] }), PageError, category);
+  }
+  const ancestor = { category: "programming", overview: "Broad guidance", lessons: [] };
+  assert.throws(() => parse({ category: valid, ancestors: [ancestor, ancestor] }), PageError);
+  assert.throws(() => parse({ category: valid, ancestors: [{ ...ancestor, category: "other" }] }), PageError);
+  assert.throws(() => parse({ category: valid, ancestors: [{ ...ancestor, category: valid }] }), PageError);
+});
+
+test("a four-level branch updates parent syntheses, navigation and citations, then rebuilds offline", async t => {
+  const branch = ["programming", "programming/game-development", "programming/game-development/graphics"];
+  const leaf = branch[2] + "/lighting";
+  const rows = ["https://a.test/\tA", "https://b.test/\tB", "https://c.test/\tC"];
+  const config = await fixture(t, rows, async ({ title }, file, guide) => {
+    await writeFile(file, "Archived " + title);
+    if (title === "A") {
+      return JSON.stringify({ ...note, category: "art/painting", overview: "How colors mix.", lessons: [] });
+    }
+    assert.ok(guide.categories.includes("art/painting"));
+    if (title === "C") {
+      for (const name of [...branch, leaf]) assert.ok(guide.categories.includes(name));
+      assert.equal(guide.context.find(item => item.category === "programming").overview, "Overview A to B");
+      return JSON.stringify({ ...note, category: "programming", overview: "Updated broad synthesis." });
+    }
+    return JSON.stringify({
+      ...note, category: leaf, related: ["art/painting"], overview: "Lighting details.",
+      lessons: [{ concept: "Shadows", rule: "Leaf-specific idea." }],
+      ancestors: branch.map((category, i) => ({
+        category, overview: i ? "Branch " + i : "Overview A to B",
+        lessons: [{ concept: "Principle", rule: "General rule " + i }],
+      })),
+    });
+  });
+  assert.equal((await buildWiki(config)).added, 3);
+  const { root } = config;
+  const index = await readFile(join(root, "index.md"), "utf8");
+  assert.match(index, /3 sources in 6 topics/);
+  assert.ok(index.includes("[programming](topics/programming/index.md) (2)"));
+  assert.ok(index.includes("      - [lighting](topics/" + leaf + "/index.md) (1)"));
+  const parent = join(root, "topics/programming");
+  const parentLessons = await readFile(join(parent, "lessons.md"), "utf8");
+  assert.match(parentLessons, /Updated broad synthesis/);
+  assert.match(parentLessons, /General rule 0/);
+  assert.doesNotMatch(parentLessons, /Leaf-specific idea/);
+  assert.match(parentLessons, /\[2\]\(game-development\/graphics\/lighting\/sources\/[a-f0-9]{24}\/content\.md\)/);
+  assert.match(await readFile(join(parent, "index.md"), "utf8"), /2 sources in this branch, 1 filed here/);
+  const leafLessons = await readFile(join(root, "topics", leaf, "lessons.md"), "utf8");
+  assert.match(leafLessons, /Leaf-specific idea/);
+  assert.ok(leafLessons.includes("[graphics](../index.md)"));
+  assert.ok(leafLessons.includes("[art/painting](../../../../art/painting/lessons.md)"));
+
+  // Every internal navigation and citation target should exist, at every depth.
+  const pages = ["index.md", "log.md"];
+  for (const name of [...branch, leaf, "art", "art/painting"]) {
+    pages.push("topics/" + name + "/index.md", "topics/" + name + "/lessons.md");
+  }
+  const before = new Map();
+  for (const page of pages) {
+    const path = join(root, page);
+    const text = await readFile(path, "utf8");
+    before.set(path, text);
+    for (const [, target] of text.matchAll(/\]\(([^<)]+)\)/g)) {
+      await access(join(dirname(path), target));
+    }
+  }
+  for (const path of before.keys()) await rm(path);
+  const never = () => assert.fail("should only replay local records");
+  const rerun = await buildWiki({ ...config, createAgent: never, checkAddress: never });
+  assert.equal(rerun.skipped, 3);
+  for (const [path, original] of before) assert.equal(await readFile(path, "utf8"), original);
+});
+
+test("flat legacy sources coexist with new direct archives and child topics", async t => {
+  const url = "https://old.test/";
+  const id = createHash("sha256").update(url).digest("hex").slice(0, 24);
+  const config = await fixture(t, [url + "\told", "https://new.test/\tnew", "https://child.test/\tchild"],
+    async ({ title }, output, guide) => {
+      assert.notEqual(title, "old");
+      assert.ok(guide.categories.includes("gardening"));
+      await writeFile(output, "New content");
+      return JSON.stringify({ ...note, category: title === "child" ? "gardening/herbs" : "gardening" });
+    });
+  const parent = join(config.root, "topics/gardening");
+  const old = join(parent, id);
+  await mkdir(old, { recursive: true });
+  await writeFile(join(config.root, ".bookmark-wiki"), "1\n");
+  await writeFile(join(old, "record.json"), JSON.stringify({
+    ...note, url, title: "old", sequence: 1, importedAt: "2026-01-01T00:00:00.000Z",
+  }));
+  await writeFile(join(old, "content.md"), "Original");
+  const result = await buildWiki(config);
+  assert.equal(result.skipped, 1);
+  assert.equal(result.added, 2);
+  assert.equal((await buildWiki(config)).skipped, 3);
+  assert.equal(await readFile(join(old, "content.md"), "utf8"), "Original");
+  const lessons = await readFile(join(parent, "lessons.md"), "utf8");
+  assert.ok(lessons.includes("[old](" + id + "/content.md)"));
+  assert.ok(lessons.includes("[new](sources/"));
+  assert.ok(lessons.includes("[herbs](herbs/lessons.md)"));
+  const log = await readFile(join(config.root, "log.md"), "utf8");
+  assert.ok(log.includes("topics/gardening/" + id + "/content.md"));
+  assert.ok(log.includes("topics/gardening/herbs/sources/"));
+});
+
+test("does not follow a symlink posing as a nested category", async t => {
+  const config = await fixture(t, []);
+  await buildWiki(config);
+  const outside = await directory(t);
+  const parent = join(config.root, "topics/gardening");
+  await mkdir(parent);
+  await symlink(outside, join(parent, "herbs"), "dir");
+  await assert.rejects(buildWiki(config), /symlink/);
+  assert.deepEqual(await readdir(outside), []);
 });
 
 test("bad rows, crawl errors and unsafe model output never become completed entries", async t => {

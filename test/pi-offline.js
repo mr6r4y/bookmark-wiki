@@ -50,6 +50,8 @@ test("isolated Pi sessions can invoke only the host-controlled crawl4ai extensio
       assert.equal(session.model.id, "gpt-6-luna");
       assert.equal(session.thinkingLevel, "low");
       assert.match(session.systemPrompt, /personal, source-grounded wiki/);
+      assert.match(session.systemPrompt, /1 to 4 slash-separated/);
+      assert.match(session.systemPrompt, /"ancestors"/);
       const output = join(dir, `page-${i}.md`);
       const markdown = await crawl(session, "https://example.test/", output);
       assert.match(markdown, /# Article/);
